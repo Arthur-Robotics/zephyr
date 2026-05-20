@@ -566,17 +566,29 @@ static int uvc_get_vs_probe_frame_interval(const struct device *dev, struct uvc_
 		return -EINVAL;
 	}
 
-	switch (request) {
-	case UVC_GET_MIN:
-		probe->dwFrameInterval = sys_cpu_to_le32(frame_desc->dwFrameInterval[0]);
-		break;
-	case UVC_GET_MAX:
+	/* Resolve MIN/MAX/RES from either descriptor variant up front, then a
+	 * single switch picks the right one. bFrameIntervalType==0 marks the
+	 * continuous-range descriptor (dwMin/dwMax/dwStep after the type field
+	 * instead of the dwFrameInterval[] array). */
+	uint32_t le_min, le_max, le_res;
+
+	if (frame_desc->bFrameIntervalType == 0) {
+		struct uvc_frame_continuous_descriptor *cdesc =
+			(struct uvc_frame_continuous_descriptor *)frame_desc;
+		le_min = cdesc->dwMinFrameInterval;
+		le_max = cdesc->dwMaxFrameInterval;
+		le_res = cdesc->dwFrameIntervalStep;
+	} else {
 		max = frame_desc->bFrameIntervalType - 1;
-		probe->dwFrameInterval = sys_cpu_to_le32(frame_desc->dwFrameInterval[max]);
-		break;
-	case UVC_GET_RES:
-		probe->dwFrameInterval = sys_cpu_to_le32(1);
-		break;
+		le_min = sys_cpu_to_le32(frame_desc->dwFrameInterval[0]);
+		le_max = sys_cpu_to_le32(frame_desc->dwFrameInterval[max]);
+		le_res = sys_cpu_to_le32(1);
+	}
+
+	switch (request) {
+	case UVC_GET_MIN: probe->dwFrameInterval = le_min; break;
+	case UVC_GET_MAX: probe->dwFrameInterval = le_max; break;
+	case UVC_GET_RES: probe->dwFrameInterval = le_res; break;
 	case UVC_GET_CUR:
 		probe->dwFrameInterval = sys_cpu_to_le32(data->video_frmival.numerator);
 		break;
@@ -685,7 +697,11 @@ static int uvc_get_vs_probe_struct(const struct device *dev, struct uvc_probe *c
 		return ret;
 	}
 
-	probe->dwClockFrequency = sys_cpu_to_le32(1);
+	/* SCR in payload header ticks at the uvcmanager RTL's 80 MHz clock —
+	 * measured at 80,000,452 Hz via /dev/video1 metadata capture, treated
+	 * as exactly 80 MHz. The host kernel uses this to convert STC values
+	 * into host-clock timestamps. */
+	probe->dwClockFrequency = sys_cpu_to_le32(80000000);
 	probe->bmFramingInfo = UVC_BMFRAMING_INFO_FID | UVC_BMFRAMING_INFO_EOF;
 	probe->bPreferedVersion = 1;
 	probe->bMinVersion = 1;
@@ -1512,15 +1528,22 @@ static int uvc_compare_frmival_desc(const void *const a, const void *const b)
 	return ib - ia;
 }
 
+/* Bitrate (bits/sec) for a frame of (fmt) at the given interval. Factor
+ * ordering matters: keep MAX(pitch,width) * nsec first, then / (NSEC/100),
+ * then * height, so the 32-bit intermediate doesn't overflow. */
+static uint32_t uvc_bitrate_for(const struct video_format *const fmt,
+				const uint64_t frmival_nsec)
+{
+	return MAX(fmt->pitch, fmt->width) * frmival_nsec / (NSEC_PER_SEC / 100)
+		* fmt->height;
+}
+
 static void uvc_set_vs_bitrate_range(struct uvc_frame_discrete_descriptor *const desc,
 				     const uint64_t frmival_nsec, struct video_format *const fmt)
 {
 	uint32_t bitrate_min = sys_le32_to_cpu(desc->dwMinBitRate);
 	uint32_t bitrate_max = sys_le32_to_cpu(desc->dwMaxBitRate);
-	uint32_t bitrate;
-
-	/* Multiplication/division in this order to avoid overflow */
-	bitrate = MAX(fmt->pitch, fmt->width) * frmival_nsec / (NSEC_PER_SEC / 100) * fmt->height;
+	uint32_t bitrate = uvc_bitrate_for(fmt, frmival_nsec);
 
 	/* Extend the min/max value to include the bitrate of this format */
 	bitrate_min = MIN(bitrate_min, bitrate);
@@ -1558,6 +1581,52 @@ static int uvc_add_vs_frame_interval(struct uvc_frame_discrete_descriptor *const
 	return 0;
 }
 
+/* Build a UVC continuous-frame descriptor from a stepwise enum entry. The
+ * format-descriptor storage is a union of continuous and discrete variants
+ * with identical headers up to bFrameIntervalType; the layout after diverges,
+ * and the host distinguishes via bFrameIntervalType==0. */
+static int uvc_fill_continuous_frame_desc(const struct device *dev,
+					  struct uvc_format_descriptor *const format_desc,
+					  struct video_format *const fmt,
+					  const struct video_frmival_stepwise *const sw)
+{
+	const struct uvc_config *cfg = dev->config;
+	struct uvc_frame_continuous_descriptor *cdesc;
+	uint64_t min_nsec = video_frmival_nsec(&sw->min);
+	uint64_t max_nsec = video_frmival_nsec(&sw->max);
+	uint32_t bitrate = uvc_bitrate_for(fmt, min_nsec);
+
+	cdesc = &uvc_new_fmt_desc(dev)->frm_cont;
+	if (cdesc == NULL) {
+		return -ENOMEM;
+	}
+
+	cdesc->bLength = sizeof(*cdesc);
+	cdesc->bDescriptorType = USB_DESC_CS_INTERFACE;
+	cdesc->bDescriptorSubtype = (format_desc->bDescriptorSubtype == UVC_VS_FORMAT_UNCOMPRESSED)
+		? UVC_VS_FRAME_UNCOMPRESSED : UVC_VS_FRAME_MJPEG;
+	cdesc->bFrameIndex = format_desc->bNumFrameDescriptors + 1;
+	cdesc->wWidth = sys_cpu_to_le16(fmt->width);
+	cdesc->wHeight = sys_cpu_to_le16(fmt->height);
+	cdesc->dwMaxVideoFrameBufferSize =
+		sys_cpu_to_le32(MAX(fmt->pitch, fmt->width) * fmt->height);
+	cdesc->bFrameIntervalType = 0;
+	cdesc->dwMinFrameInterval = sys_cpu_to_le32(min_nsec / 100);
+	cdesc->dwMaxFrameInterval = sys_cpu_to_le32(max_nsec / 100);
+	/* numerator==0 in the V4L2 stepwise step means truly continuous; pass
+	 * that through to UVC's dwFrameIntervalStep=0 (no quantisation). */
+	cdesc->dwFrameIntervalStep =
+		sys_cpu_to_le32(sw->step.numerator == 0 ? 0
+				: video_frmival_nsec(&sw->step) / 100);
+	cdesc->dwDefaultFrameInterval = cdesc->dwMinFrameInterval;
+	cdesc->dwMinBitRate = sys_cpu_to_le32(bitrate);
+	cdesc->dwMaxBitRate = sys_cpu_to_le32(bitrate);
+
+	format_desc->bNumFrameDescriptors++;
+	cfg->desc->if1_hdr.wTotalLength += cdesc->bLength;
+	return 0;
+}
+
 static int uvc_add_vs_frame_desc(const struct device *dev,
 				 struct uvc_format_descriptor *const format_desc,
 				 const struct video_format_cap *const cap, const bool min)
@@ -1579,6 +1648,14 @@ static int uvc_add_vs_frame_desc(const struct device *dev,
 	LOG_INF("Adding frame descriptor #%u for %ux%u",
 		format_desc->bNumFrameDescriptors + 1, w, h);
 
+	/* Peek the first enum entry. STEPWISE -> continuous UVC descriptor;
+	 * DISCRETE -> fall through and accumulate the legacy discrete list. */
+	if (video_enum_frmival(data->video_dev, &fie) == 0
+	    && fie.type == VIDEO_FRMIVAL_TYPE_STEPWISE) {
+		return uvc_fill_continuous_frame_desc(dev, format_desc, &fmt,
+						      &fie.stepwise);
+	}
+
 	desc = &uvc_new_fmt_desc(dev)->frm_disc;
 	if (desc == NULL) {
 		return -ENOMEM;
@@ -1594,6 +1671,13 @@ static int uvc_add_vs_frame_desc(const struct device *dev,
 		? UVC_VS_FRAME_UNCOMPRESSED : UVC_VS_FRAME_MJPEG;
 	desc->dwMinBitRate = sys_cpu_to_le32(UINT32_MAX);
 	desc->dwMaxBitRate = sys_cpu_to_le32(0);
+
+	/* The peek above already returned the first DISCRETE entry — fold it in
+	 * here and continue iterating from index 1. */
+	if (fie.type == VIDEO_FRMIVAL_TYPE_DISCRETE) {
+		uvc_add_vs_frame_interval(desc, &fie.discrete, &fmt);
+		fie.index = 1;
+	}
 
 	/* Add the adwFrameInterval fields at the end of this descriptor */
 	while (video_enum_frmival(data->video_dev, &fie) == 0) {
@@ -1844,7 +1928,9 @@ static struct net_buf *uvc_initiate_transfer(const struct device *dev,
 		((struct uvc_payload_header *)buf->data)->bmHeaderInfo |=
 			UVC_BMHEADERINFO_END_OF_FRAME;
 
-		/* Toggle the Frame ID of the next vbuf */
+		/* Toggle the Frame ID of the next vbuf. PTS for the next frame
+		 * is sampled at start-of-frame in uvc_initiate_transfer above
+		 * (vbuf->line_offset == 0 case), not here. */
 		data->payload_header.bmHeaderInfo ^= UVC_BMHEADERINFO_FRAMEID;
 
 		*next_line_offset = 0;
@@ -2162,7 +2248,19 @@ static int uvc_preinit(const struct device *dev)
 
 	__ASSERT_NO_MSG(dev->config != NULL);
 
+	/* The uvcmanager RTL block rewrites the UVC payload header in flight:
+	 * it strips bytes 2+ from whatever firmware wrote, then appends a
+	 * 6-byte SCR (4-byte STC + 2-byte SOF) sampled from its own 80 MHz
+	 * clock. Final on-wire header is 8 bytes:
+	 *     [bHeaderLength=8][bmHeaderInfo with SCR bit set][STC][SOF]
+	 * Verified empirically via /dev/video1 metadata capture 2026-05-13.
+	 *
+	 * So firmware should just emit the minimal 2-byte base header — any
+	 * PTS or other optional fields we write get overwritten. Setting
+	 * bHeaderLength=2 keeps the firmware-side packet layout consistent
+	 * with what RTL expects to manipulate. */
 	data->payload_header.bHeaderLength = 2;
+	data->payload_header.bmHeaderInfo = 0;
 	data->format_id = 1;
 	data->frame_id = 1;
 
@@ -2210,7 +2308,8 @@ static struct uvc_desc uvc_desc_##n = {						\
 			sizeof(struct uvc_processing_unit_descriptor) +		\
 			sizeof(struct uvc_extension_unit_descriptor) +		\
 			sizeof(struct uvc_output_terminal_descriptor)),		\
-		.dwClockFrequency = sys_cpu_to_le32(30000000),			\
+		/* SCR ticks at the uvcmanager RTL's 80 MHz clock (empirical). */ \
+		.dwClockFrequency = sys_cpu_to_le32(80000000),			\
 		.bInCollection = 1,						\
 		.baInterfaceNr = {0},						\
 	},									\
